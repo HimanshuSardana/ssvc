@@ -109,6 +109,174 @@ class FileStore(Store):
         return records
 
 
+def _connect(dsn: str) -> Any:
+    try:
+        import psycopg
+        from psycopg.rows import dict_row
+    except ImportError as exc:
+        raise SsvcError("psycopg is required; install ssvc[postgres]") from exc
+    return psycopg.connect(dsn, row_factory=dict_row)
+
+
+def _row_to_record(row: Any) -> dict[str, Any]:
+    record = dict(row)
+    files = record.get("files")
+    record["files"] = files if isinstance(files, dict) else json.loads(files or "{}")
+    return record
+
+
+class PostgresStore(Store):
+    def __init__(self, dsn: str, connect: Any = None):
+        self.dsn = dsn
+        self._connect = connect or _connect
+        self._ensure_schema()
+
+    def _ensure_schema(self) -> None:
+        statements = [
+            """
+            CREATE TABLE IF NOT EXISTS ssvc_blobs (
+                digest TEXT PRIMARY KEY,
+                bytes BYTEA NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS ssvc_commits (
+                id TEXT PRIMARY KEY,
+                parent TEXT REFERENCES ssvc_commits(id),
+                author TEXT,
+                user_id TEXT,
+                course_id TEXT,
+                module_id TEXT,
+                block_key TEXT,
+                action TEXT,
+                prompt TEXT,
+                message TEXT NOT NULL,
+                time TEXT NOT NULL,
+                files JSONB NOT NULL
+            )
+            """,
+        ]
+        statements.extend(
+            f"ALTER TABLE ssvc_commits ADD COLUMN IF NOT EXISTS {field} TEXT"
+            for field in META_FIELDS
+        )
+        statements.extend(
+            [
+                "ALTER TABLE ssvc_commits ADD COLUMN IF NOT EXISTS parent TEXT REFERENCES ssvc_commits(id)",
+                "ALTER TABLE ssvc_commits ADD COLUMN IF NOT EXISTS message TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE ssvc_commits ADD COLUMN IF NOT EXISTS time TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE ssvc_commits ADD COLUMN IF NOT EXISTS files JSONB NOT NULL DEFAULT '{}'::jsonb",
+                """
+                CREATE INDEX IF NOT EXISTS ssvc_commits_module_block_time_idx
+                ON ssvc_commits (module_id, block_key, time DESC)
+                """,
+            ]
+        )
+        with self._connect(self.dsn) as connection:
+            for statement in statements:
+                connection.execute(statement)
+
+    def head(self, meta: dict[str, Any] | None = None) -> str | None:
+        meta = meta or {}
+        where = []
+        params: list[Any] = []
+        for field in SCOPE_FIELDS:
+            value = meta.get(field)
+            if value is not None:
+                where.append(f"{field} = %s")
+                params.append(str(value))
+        sql = "SELECT id FROM ssvc_commits"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY time DESC, id DESC LIMIT 1"
+        with self._connect(self.dsn) as connection:
+            row = connection.execute(sql, params).fetchone()
+        return row["id"] if row else None
+
+    def set_head(self, commit_id: str, meta: dict[str, Any] | None = None) -> None:
+        return None
+
+    def put_blob(self, digest: str, data: bytes) -> None:
+        with self._connect(self.dsn) as connection:
+            connection.execute(
+                """
+                INSERT INTO ssvc_blobs (digest, bytes) VALUES (%s, %s)
+                ON CONFLICT (digest) DO NOTHING
+                """,
+                (digest, data),
+            )
+
+    def get_blob(self, digest: str) -> bytes:
+        with self._connect(self.dsn) as connection:
+            row = connection.execute(
+                "SELECT bytes FROM ssvc_blobs WHERE digest = %s", (digest,)
+            ).fetchone()
+        if row is None:
+            raise SsvcError(f"unknown blob: {digest}")
+        return bytes(row["bytes"])
+
+    def put_commit(self, record: dict[str, Any]) -> None:
+        params = {field: record.get(field) for field in META_FIELDS}
+        params.update(
+            {
+                "id": record["id"],
+                "parent": record.get("parent"),
+                "message": record["message"],
+                "time": record["time"],
+                "files": json.dumps(record["files"]),
+            }
+        )
+        with self._connect(self.dsn) as connection:
+            connection.execute(
+                """
+                INSERT INTO ssvc_commits (
+                    id, parent, author, user_id, course_id, module_id,
+                    block_key, action, prompt, message, time, files
+                ) VALUES (
+                    %(id)s, %(parent)s, %(author)s, %(user_id)s, %(course_id)s,
+                    %(module_id)s, %(block_key)s, %(action)s, %(prompt)s,
+                    %(message)s, %(time)s, %(files)s::jsonb
+                )
+                """,
+                params,
+            )
+
+    def get_commit(self, commit_id: str) -> dict[str, Any]:
+        with self._connect(self.dsn) as connection:
+            row = connection.execute(
+                """
+                SELECT id, parent, author, user_id, course_id, module_id,
+                       block_key, action, prompt, message, time, files
+                FROM ssvc_commits WHERE id = %s
+                """,
+                (commit_id,),
+            ).fetchone()
+        if row is None:
+            raise SsvcError(f"unknown commit: {commit_id}")
+        return _row_to_record(row)
+
+    def list_commits(
+        self, module_id: str | None = None, block_key: str | None = None
+    ) -> list[dict[str, Any]]:
+        where = []
+        params: list[Any] = []
+        for field, value in (("module_id", module_id), ("block_key", block_key)):
+            if value is not None:
+                where.append(f"{field} = %s")
+                params.append(str(value))
+        sql = """
+            SELECT id, parent, author, user_id, course_id, module_id,
+                   block_key, action, prompt, message, time, files
+            FROM ssvc_commits
+        """
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY time DESC, id DESC"
+        with self._connect(self.dsn) as connection:
+            rows = connection.execute(sql, params).fetchall()
+        return [_row_to_record(row) for row in rows]
+
+
 def init(path: str | Path = ".") -> Path:
     root = Path(path).resolve()
     store = FileStore(root)
@@ -189,14 +357,24 @@ def _short(commit_id: str) -> str:
     return commit_id[:12]
 
 
+def _resolve_store(store: Store | None, dsn: str | None) -> Store:
+    if store is not None:
+        return store
+    dsn = dsn or os.environ.get("SSVC_DSN")
+    if dsn:
+        return PostgresStore(dsn)
+    return FileStore(_find_root())
+
+
 def commit_files(
     files: dict[str, bytes],
     message: str,
     meta: dict[str, Any] | None = None,
     *,
     store: Store | None = None,
+    dsn: str | None = None,
 ) -> str:
-    store = store or FileStore(_find_root())
+    store = _resolve_store(store, dsn)
     message = message.strip()
     if not message:
         raise SsvcError("commit message cannot be empty")
@@ -301,6 +479,23 @@ def _print_log(records: list[dict[str, Any]], head: str | None) -> list[dict[str
 def log(root: Path) -> list[dict[str, Any]]:
     store = FileStore(root)
     return _print_log(store.list_commits(), store.head())
+
+
+def list_versions(
+    dsn: str, module_id: str | None = None, block_key: str | None = None
+) -> list[dict[str, Any]]:
+    return PostgresStore(dsn).list_commits(module_id, block_key)
+
+
+def get_version(dsn: str, commit_id: str) -> dict[str, Any]:
+    return PostgresStore(dsn).get_commit(commit_id)
+
+
+def log_versions(
+    dsn: str, module_id: str | None = None, block_key: str | None = None
+) -> list[dict[str, Any]]:
+    records = list_versions(dsn, module_id, block_key)
+    return _print_log(records, records[0]["id"] if records else None)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -12,6 +12,11 @@ dependencies = []
 [project.scripts]
 ssvc = "ssvc:main"
 
+[project.optional-dependencies]
+postgres = [
+    "psycopg[binary]>=3.3.9",
+]
+
 [build-system]
 requires = ["uv_build>=0.12.14,<0.13.0"]
 build-backend = "uv_build"
