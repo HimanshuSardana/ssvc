@@ -82,6 +82,9 @@ def test_commit_snapshots_markdown_and_checkout_restores(tmp_path):
 
     first = commit(root, "first")
     record = json.loads((root / ".ssvc" / "commits" / f"{first}.json").read_text())
+    index = json.loads((root / ".ssvc" / "index.json").read_text())
+    assert index["README.md"]["digest"] == record["files"]["README.md"]
+    assert index["nested/page.markdown"]["digest"] == record["files"]["nested/page.markdown"]
     assert record["parent"] is None
     assert record["files"] == {
         "README.md": hashlib.sha256(b"# first").hexdigest(),
@@ -96,13 +99,18 @@ def test_commit_snapshots_markdown_and_checkout_restores(tmp_path):
     (root / "later.md").write_text("later", encoding="utf-8")
     second = commit(root, "second")
     assert json.loads((root / ".ssvc" / "commits" / f"{second}.json").read_text())["parent"] == first
+    unchanged_mtime = (root / "nested" / "page.markdown").stat().st_mtime_ns
 
     checkout(root, first[:8])
     assert (root / "README.md").read_text() == "# first"
     assert (root / "nested" / "page.markdown").read_text() == "page"
     assert not (root / "later.md").exists()
+    assert (root / "nested" / "page.markdown").stat().st_mtime_ns == unchanged_mtime
     assert (root / "image.png").read_bytes() == b"\x89PNG"
     assert (root / ".ssvc" / "HEAD").read_text().strip() == first
+    assert set(json.loads((root / ".ssvc" / "index.json").read_text())) == set(
+        record["files"]
+    )
 
     (root / "README.md").write_text("dirty", encoding="utf-8")
     with pytest.raises(SsvcError, match="uncommitted"):
@@ -131,6 +139,20 @@ def test_cli_dispatches_commands(tmp_path, monkeypatch, capsys):
 
     assert main(["checkout", "deadbeef"]) == 1
     assert "unknown commit: deadbeef" in capsys.readouterr().err
+
+
+def test_checkout_falls_back_without_index(tmp_path):
+    root = tmp_path / "project"
+    init(root)
+    (root / "a.md").write_text("one", encoding="utf-8")
+    first = commit(root, "first")
+    (root / "a.md").write_text("two", encoding="utf-8")
+    commit(root, "second")
+    (root / ".ssvc" / "index.json").unlink()
+
+    checkout(root, first[:8])
+    assert (root / "a.md").read_text() == "one"
+    assert (root / ".ssvc" / "index.json").exists()
 
 
 def test_log_lists_all_commits_newest_first(tmp_path, capsys):

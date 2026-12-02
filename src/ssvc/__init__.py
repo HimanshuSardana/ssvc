@@ -43,6 +43,12 @@ class Store:
     ) -> list[dict[str, Any]]:
         raise NotImplementedError
 
+    def load_index(self) -> dict[str, dict[str, Any]]:
+        raise NotImplementedError
+
+    def put_index(self, index: dict[str, dict[str, Any]]) -> None:
+        raise NotImplementedError
+
 
 class FileStore(Store):
     def __init__(self, root: str | Path):
@@ -63,6 +69,10 @@ class FileStore(Store):
     @property
     def head_file(self) -> Path:
         return self.repo / "HEAD"
+
+    @property
+    def index_file(self) -> Path:
+        return self.repo / "index.json"
 
     def head(self, meta: dict[str, Any] | None = None) -> str | None:
         if not self.head_file.exists():
@@ -107,6 +117,20 @@ class FileStore(Store):
             if value is not None:
                 records = [record for record in records if record.get(field) == str(value)]
         return records
+
+    def load_index(self) -> dict[str, dict[str, Any]]:
+        if not self.index_file.exists():
+            return {}
+        try:
+            data = json.loads(self.index_file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def put_index(self, index: dict[str, dict[str, Any]]) -> None:
+        self.index_file.write_text(
+            json.dumps(index, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
 
 
 def _connect(dsn: str) -> Any:
@@ -285,6 +309,7 @@ def init(path: str | Path = ".") -> Path:
     store.objects.mkdir(parents=True)
     store.commits.mkdir(parents=True)
     store.head_file.write_text("", encoding="utf-8")
+    store.put_index({})
     print(f"Initialized empty ssvc repository in {store.repo}")
     return root
 
@@ -297,18 +322,84 @@ def _find_root() -> Path:
     raise SsvcError("not an ssvc repository (run 'ssvc init' first)")
 
 
-def _read_files(root: Path) -> dict[str, bytes]:
-    files: dict[str, bytes] = {}
-    for directory, subdirs, names in os.walk(root):
-        subdirs[:] = sorted(name for name in subdirs if not name.startswith("."))
-        for name in sorted(names):
-            if name.startswith(".") or not name.endswith(MARKDOWN_SUFFIXES):
+def _scan_paths(root: Path):
+    stack = [root]
+    while stack:
+        directory = stack.pop()
+        with os.scandir(directory) as scanner:
+            entries = sorted(scanner, key=lambda entry: entry.name)
+        subdirs = []
+        for entry in entries:
+            if entry.name.startswith("."):
                 continue
-            path = Path(directory) / name
-            if path.is_symlink():
-                continue
-            files[path.relative_to(root).as_posix()] = path.read_bytes()
-    return files
+            path = Path(entry.path)
+            if entry.is_dir(follow_symlinks=False):
+                subdirs.append(path)
+            elif entry.is_file(follow_symlinks=False) and entry.name.endswith(MARKDOWN_SUFFIXES):
+                yield path, path.relative_to(root).as_posix()
+        stack.extend(reversed(subdirs))
+
+
+def _stat_entry(path: Path, digest: str) -> dict[str, Any]:
+    stat = path.stat(follow_symlinks=False)
+    return {
+        "digest": digest,
+        "mtime_ns": stat.st_mtime_ns,
+        "ctime_ns": stat.st_ctime_ns,
+        "size": stat.st_size,
+    }
+
+
+def _index_matches(entry: Any, stat: Any) -> bool:
+    return (
+        isinstance(entry, dict)
+        and entry.get("digest") is not None
+        and entry.get("mtime_ns") == stat.st_mtime_ns
+        and entry.get("ctime_ns") == stat.st_ctime_ns
+        and entry.get("size") == stat.st_size
+    )
+
+
+def _hash_data(data: bytes, name: str) -> tuple[str, bytes]:
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise SsvcError(f"not UTF-8 markdown: {name}") from None
+    return hashlib.sha256(data).hexdigest(), data
+
+
+def _prepare_tree(
+    root: Path, index: dict[str, dict[str, Any]], objects: Path
+) -> tuple[dict[str, str], dict[str, bytes], dict[str, dict[str, Any]]]:
+    prepared: dict[str, str] = {}
+    blobs: dict[str, bytes] = {}
+    new_index: dict[str, dict[str, Any]] = {}
+    for path, name in _scan_paths(root):
+        stat = path.stat(follow_symlinks=False)
+        cached = index.get(name)
+        if _index_matches(cached, stat) and (objects / cached["digest"]).is_file():
+            prepared[name] = cached["digest"]
+            new_index[name] = cached
+            continue
+        data = path.read_bytes()
+        digest, data = _hash_data(data, name)
+        prepared[name] = digest
+        blobs[digest] = data
+        new_index[name] = _stat_entry(path, digest)
+    return prepared, blobs, new_index
+
+
+def _current_tree(root: Path, index: dict[str, dict[str, Any]]) -> dict[str, str]:
+    digests: dict[str, str] = {}
+    for path, name in _scan_paths(root):
+        stat = path.stat(follow_symlinks=False)
+        cached = index.get(name)
+        if _index_matches(cached, stat):
+            digests[name] = cached["digest"]
+            continue
+        data = path.read_bytes()
+        digests[name], _ = _hash_data(data, name)
+    return digests
 
 
 def _validate_path(name: str) -> None:
@@ -328,11 +419,7 @@ def _prepare_files(files: dict[str, bytes]) -> tuple[dict[str, str], dict[str, b
             data = bytes(value)
         else:
             raise SsvcError(f"expected bytes for {name}")
-        try:
-            data.decode("utf-8")
-        except UnicodeDecodeError:
-            raise SsvcError(f"not UTF-8 markdown: {name}") from None
-        digest = hashlib.sha256(data).hexdigest()
+        digest, data = _hash_data(data, name)
         digests[name] = digest
         blobs[digest] = data
     return digests, blobs
@@ -366,19 +453,18 @@ def _resolve_store(store: Store | None, dsn: str | None) -> Store:
     return FileStore(_find_root())
 
 
-def commit_files(
-    files: dict[str, bytes],
+def _commit_prepared(
+    prepared: dict[str, str],
+    blobs: dict[str, bytes],
     message: str,
-    meta: dict[str, Any] | None = None,
-    *,
-    store: Store | None = None,
-    dsn: str | None = None,
+    meta: dict[str, Any] | None,
+    store: Store | None,
+    dsn: str | None,
 ) -> str:
     store = _resolve_store(store, dsn)
     message = message.strip()
     if not message:
         raise SsvcError("commit message cannot be empty")
-    prepared, blobs = _prepare_files(files)
     normalized_meta = _normalize_meta(meta)
     parent = store.head(normalized_meta)
     if parent and prepared == store.get_commit(parent)["files"]:
@@ -399,9 +485,24 @@ def commit_files(
     return commit_id
 
 
+def commit_files(
+    files: dict[str, bytes],
+    message: str,
+    meta: dict[str, Any] | None = None,
+    *,
+    store: Store | None = None,
+    dsn: str | None = None,
+) -> str:
+    prepared, blobs = _prepare_files(files)
+    return _commit_prepared(prepared, blobs, message, meta, store, dsn)
+
+
 def commit(root: Path, message: str) -> str:
     root = Path(root).resolve()
-    commit_id = commit_files(_read_files(root), message, store=FileStore(root))
+    store = FileStore(root)
+    prepared, blobs, new_index = _prepare_tree(root, store.load_index(), store.objects)
+    commit_id = _commit_prepared(prepared, blobs, message, None, store, None)
+    store.put_index(new_index)
     print(f"[{_short(commit_id)}] {message}")
     return commit_id
 
@@ -434,22 +535,23 @@ def checkout(root: Path, commit_id: str) -> str:
     if current_id is None:
         raise SsvcError("no commits to check out")
     current = store.get_commit(current_id)
-    if _prepare_files(_read_files(root))[0] != current["files"]:
+    current_tree = _current_tree(root, store.load_index())
+    if current_tree != current["files"]:
         raise SsvcError("working tree has uncommitted markdown changes; commit first")
     target = _resolve_commit(store, commit_id)
     removed = {
         name: _safe_path(root, name)
-        for name in current["files"]
+        for name in current_tree
         if name not in target["files"]
     }
-    restored = {
-        name: (_safe_path(root, name), digest)
+    changed = {
+        name: digest
         for name, digest in target["files"].items()
+        if current_tree.get(name) != digest
     }
-    data = {
-        name: store.get_blob(digest) for name, (_, digest) in restored.items()
-    }
-    for path, _ in restored.values():
+    data = {name: store.get_blob(digest) for name, digest in changed.items()}
+    for name in changed:
+        path = _safe_path(root, name)
         if path.is_dir():
             raise SsvcError(f"cannot restore over directory: {path.relative_to(root)}")
     for path in removed.values():
@@ -457,9 +559,16 @@ def checkout(root: Path, commit_id: str) -> str:
             raise SsvcError(f"cannot remove directory: {path.relative_to(root)}")
     for path in removed.values():
         path.unlink(missing_ok=True)
-    for name, (path, _) in restored.items():
+    for name, digest in changed.items():
+        path = _safe_path(root, name)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data[name])
+    store.put_index(
+        {
+            name: _stat_entry(_safe_path(root, name), digest)
+            for name, digest in target["files"].items()
+        }
+    )
     store.set_head(target["id"])
     print(f"Checked out {_short(target['id'])}: {target['message']}")
     return target["id"]
