@@ -1,4 +1,3 @@
-import hashlib
 import json
 
 import pytest
@@ -11,6 +10,7 @@ from ssvc import (
     commit,
     commit_files,
     get_version,
+    hash_bytes,
     init,
     list_versions,
     log,
@@ -87,8 +87,8 @@ def test_commit_snapshots_markdown_and_checkout_restores(tmp_path):
     assert index["nested/page.markdown"]["digest"] == record["files"]["nested/page.markdown"]
     assert record["parent"] is None
     assert record["files"] == {
-        "README.md": hashlib.sha256(b"# first").hexdigest(),
-        "nested/page.markdown": hashlib.sha256(b"page").hexdigest(),
+        "README.md": hash_bytes(b"# first"),
+        "nested/page.markdown": hash_bytes(b"page"),
     }
     assert (root / ".ssvc" / "objects" / record["files"]["README.md"]).read_bytes() == b"# first"
 
@@ -196,7 +196,7 @@ def test_commit_files_keeps_parent_chain_per_block_key():
     assert store.commits[first]["parent"] is None
     assert store.commits[first]["module_id"] == "7"
     assert store.commits[first]["block_key"] == "intro-1"
-    assert store.blobs[hashlib.sha256(b"# one").hexdigest()] == b"# one"
+    assert store.blobs[hash_bytes(b"# one")] == b"# one"
 
     with pytest.raises(SsvcError, match="nothing to commit"):
         ssvc.commit_files({"block.md": b"# one"}, "again", meta, store=store)

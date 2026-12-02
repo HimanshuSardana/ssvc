@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 MARKDOWN_SUFFIXES = (".md", ".markdown")
+DIGEST_PREFIX = "blake2b-"
 META_FIELDS = ("author", "user_id", "course_id", "module_id", "block_key", "action", "prompt")
 SCOPE_FIELDS = ("user_id", "course_id", "module_id", "block_key")
 
@@ -361,12 +362,20 @@ def _index_matches(entry: Any, stat: Any) -> bool:
     )
 
 
+def hash_bytes(data: bytes | bytearray | memoryview | str) -> str:
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    data = bytes(data)
+    data.decode("utf-8")
+    return DIGEST_PREFIX + hashlib.blake2b(data, digest_size=16).hexdigest()
+
+
 def _hash_data(data: bytes, name: str) -> tuple[str, bytes]:
     try:
-        data.decode("utf-8")
+        digest = hash_bytes(data)
     except UnicodeDecodeError:
         raise SsvcError(f"not UTF-8 markdown: {name}") from None
-    return hashlib.sha256(data).hexdigest(), data
+    return digest, data
 
 
 def _prepare_tree(
@@ -429,7 +438,7 @@ def _prepare_files(files: dict[str, bytes]) -> tuple[dict[str, str], dict[str, b
             data = bytes(value)
         else:
             raise SsvcError(f"expected bytes for {name}")
-        digest, data = _hash_data(data, name)
+        digest, data = _hash_data(bytes(data), name)
         digests[name] = digest
         blobs[digest] = data
     return digests, blobs
