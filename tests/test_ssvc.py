@@ -235,6 +235,7 @@ def test_db_version_helpers_newest_first(monkeypatch, capsys):
 
 
 def test_postgres_store_schema_and_parameterized_queries(monkeypatch):
+    ssvc._SCHEMA_READY.clear()
     executed = []
 
     class FakeConnection:
@@ -295,3 +296,50 @@ def test_postgres_store_schema_and_parameterized_queries(monkeypatch):
     sql, params = executed[-1]
     assert "block_key = %s" in sql
     assert params == ["b1"]
+
+
+def test_schema_initialization_is_cached_per_dsn(monkeypatch):
+    ssvc._SCHEMA_READY.clear()
+    calls = []
+
+    class FakeConnection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, params=None):
+            return self
+
+    monkeypatch.setattr(ssvc, "_connect", lambda dsn: calls.append(dsn) or FakeConnection())
+    PostgresStore("dsn-a")
+    PostgresStore("dsn-a")
+    assert calls == ["dsn-a"]
+
+    ssvc.ensure_schema("dsn-a", force=True)
+    assert calls == ["dsn-a", "dsn-a"]
+    ssvc._SCHEMA_READY.clear()
+
+
+def test_postgres_store_reuses_shared_connection(monkeypatch):
+    opened = []
+
+    class FakeConnection:
+        def __init__(self):
+            self.executed = []
+
+        def execute(self, sql, params=None):
+            self.executed.append((sql, params))
+            return self
+
+        def fetchone(self):
+            return None
+
+    monkeypatch.setattr(ssvc, "_connect", lambda dsn: opened.append(dsn) or FakeConnection())
+    shared = FakeConnection()
+    store = PostgresStore("dsn-shared", connection=shared, schema=False)
+
+    store.head({"block_key": "b1"})
+    assert opened == []
+    assert any("SELECT id FROM ssvc_commits" in sql for sql, _ in shared.executed)

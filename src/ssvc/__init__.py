@@ -4,6 +4,7 @@ import getpass
 import hashlib
 import json
 import os
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -148,56 +149,83 @@ def _row_to_record(row: Any) -> dict[str, Any]:
     return record
 
 
+_SCHEMA_READY: set[str] = set()
+_SCHEMA_STATEMENTS = [
+    """
+    CREATE TABLE IF NOT EXISTS ssvc_blobs (
+        digest TEXT PRIMARY KEY,
+        bytes BYTEA NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS ssvc_commits (
+        id TEXT PRIMARY KEY,
+        parent TEXT REFERENCES ssvc_commits(id),
+        author TEXT,
+        user_id TEXT,
+        course_id TEXT,
+        module_id TEXT,
+        block_key TEXT,
+        action TEXT,
+        prompt TEXT,
+        message TEXT NOT NULL,
+        time TEXT NOT NULL,
+        files JSONB NOT NULL
+    )
+    """,
+]
+_SCHEMA_STATEMENTS.extend(
+    f"ALTER TABLE ssvc_commits ADD COLUMN IF NOT EXISTS {field} TEXT"
+    for field in META_FIELDS
+)
+_SCHEMA_STATEMENTS.extend(
+    [
+        "ALTER TABLE ssvc_commits ADD COLUMN IF NOT EXISTS parent TEXT REFERENCES ssvc_commits(id)",
+        "ALTER TABLE ssvc_commits ADD COLUMN IF NOT EXISTS message TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE ssvc_commits ADD COLUMN IF NOT EXISTS time TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE ssvc_commits ADD COLUMN IF NOT EXISTS files JSONB NOT NULL DEFAULT '{}'::jsonb",
+        """
+        CREATE INDEX IF NOT EXISTS ssvc_commits_module_block_time_idx
+        ON ssvc_commits (module_id, block_key, time DESC)
+        """,
+    ]
+)
+
+
+@contextmanager
+def _connection(dsn: str, connect: Any = None, shared: Any = None):
+    if shared is not None:
+        yield shared
+    else:
+        with (connect or _connect)(dsn) as connection:
+            yield connection
+
+
+def ensure_schema(
+    dsn: str, *, connect: Any = None, connection: Any = None, force: bool = False
+) -> None:
+    if dsn in _SCHEMA_READY and not force:
+        return
+    with _connection(dsn, connect, connection) as active:
+        for statement in _SCHEMA_STATEMENTS:
+            active.execute(statement)
+    _SCHEMA_READY.add(dsn)
+
+
 class PostgresStore(Store):
-    def __init__(self, dsn: str, connect: Any = None):
+    def __init__(
+        self,
+        dsn: str,
+        connect: Any = None,
+        connection: Any = None,
+        *,
+        schema: bool = True,
+    ):
         self.dsn = dsn
         self._connect = connect or _connect
-        self._ensure_schema()
-
-    def _ensure_schema(self) -> None:
-        statements = [
-            """
-            CREATE TABLE IF NOT EXISTS ssvc_blobs (
-                digest TEXT PRIMARY KEY,
-                bytes BYTEA NOT NULL
-            )
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS ssvc_commits (
-                id TEXT PRIMARY KEY,
-                parent TEXT REFERENCES ssvc_commits(id),
-                author TEXT,
-                user_id TEXT,
-                course_id TEXT,
-                module_id TEXT,
-                block_key TEXT,
-                action TEXT,
-                prompt TEXT,
-                message TEXT NOT NULL,
-                time TEXT NOT NULL,
-                files JSONB NOT NULL
-            )
-            """,
-        ]
-        statements.extend(
-            f"ALTER TABLE ssvc_commits ADD COLUMN IF NOT EXISTS {field} TEXT"
-            for field in META_FIELDS
-        )
-        statements.extend(
-            [
-                "ALTER TABLE ssvc_commits ADD COLUMN IF NOT EXISTS parent TEXT REFERENCES ssvc_commits(id)",
-                "ALTER TABLE ssvc_commits ADD COLUMN IF NOT EXISTS message TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE ssvc_commits ADD COLUMN IF NOT EXISTS time TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE ssvc_commits ADD COLUMN IF NOT EXISTS files JSONB NOT NULL DEFAULT '{}'::jsonb",
-                """
-                CREATE INDEX IF NOT EXISTS ssvc_commits_module_block_time_idx
-                ON ssvc_commits (module_id, block_key, time DESC)
-                """,
-            ]
-        )
-        with self._connect(self.dsn) as connection:
-            for statement in statements:
-                connection.execute(statement)
+        self._shared = connection
+        if schema:
+            ensure_schema(dsn, connect=self._connect, connection=connection)
 
     def head(self, meta: dict[str, Any] | None = None) -> str | None:
         meta = meta or {}
@@ -212,7 +240,7 @@ class PostgresStore(Store):
         if where:
             sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY time DESC, id DESC LIMIT 1"
-        with self._connect(self.dsn) as connection:
+        with _connection(self.dsn, self._connect, self._shared) as connection:
             row = connection.execute(sql, params).fetchone()
         return row["id"] if row else None
 
@@ -220,7 +248,7 @@ class PostgresStore(Store):
         return None
 
     def put_blob(self, digest: str, data: bytes) -> None:
-        with self._connect(self.dsn) as connection:
+        with _connection(self.dsn, self._connect, self._shared) as connection:
             connection.execute(
                 """
                 INSERT INTO ssvc_blobs (digest, bytes) VALUES (%s, %s)
@@ -230,7 +258,7 @@ class PostgresStore(Store):
             )
 
     def get_blob(self, digest: str) -> bytes:
-        with self._connect(self.dsn) as connection:
+        with _connection(self.dsn, self._connect, self._shared) as connection:
             row = connection.execute(
                 "SELECT bytes FROM ssvc_blobs WHERE digest = %s", (digest,)
             ).fetchone()
@@ -249,7 +277,7 @@ class PostgresStore(Store):
                 "files": json.dumps(record["files"]),
             }
         )
-        with self._connect(self.dsn) as connection:
+        with _connection(self.dsn, self._connect, self._shared) as connection:
             connection.execute(
                 """
                 INSERT INTO ssvc_commits (
@@ -265,7 +293,7 @@ class PostgresStore(Store):
             )
 
     def get_commit(self, commit_id: str) -> dict[str, Any]:
-        with self._connect(self.dsn) as connection:
+        with _connection(self.dsn, self._connect, self._shared) as connection:
             row = connection.execute(
                 """
                 SELECT id, parent, author, user_id, course_id, module_id,
@@ -295,7 +323,7 @@ class PostgresStore(Store):
         if where:
             sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY time DESC, id DESC"
-        with self._connect(self.dsn) as connection:
+        with _connection(self.dsn, self._connect, self._shared) as connection:
             rows = connection.execute(sql, params).fetchall()
         return [_row_to_record(row) for row in rows]
 
@@ -609,19 +637,29 @@ def log(root: Path) -> list[dict[str, Any]]:
 
 
 def list_versions(
-    dsn: str, module_id: str | None = None, block_key: str | None = None
+    dsn: str,
+    module_id: str | None = None,
+    block_key: str | None = None,
+    *,
+    store: Store | None = None,
 ) -> list[dict[str, Any]]:
-    return PostgresStore(dsn).list_commits(module_id, block_key)
+    return (store or PostgresStore(dsn)).list_commits(module_id, block_key)
 
 
-def get_version(dsn: str, commit_id: str) -> dict[str, Any]:
-    return PostgresStore(dsn).get_commit(commit_id)
+def get_version(
+    dsn: str, commit_id: str, *, store: Store | None = None
+) -> dict[str, Any]:
+    return (store or PostgresStore(dsn)).get_commit(commit_id)
 
 
 def log_versions(
-    dsn: str, module_id: str | None = None, block_key: str | None = None
+    dsn: str,
+    module_id: str | None = None,
+    block_key: str | None = None,
+    *,
+    store: Store | None = None,
 ) -> list[dict[str, Any]]:
-    records = list_versions(dsn, module_id, block_key)
+    records = list_versions(dsn, module_id, block_key, store=store)
     return _print_log(records, records[0]["id"] if records else None)
 
 
