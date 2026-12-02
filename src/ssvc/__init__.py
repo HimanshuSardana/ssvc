@@ -323,7 +323,8 @@ def _find_root() -> Path:
 
 
 def _scan_paths(root: Path):
-    stack = [root]
+    root_str = str(root)
+    stack = [root_str]
     while stack:
         directory = stack.pop()
         with os.scandir(directory) as scanner:
@@ -332,16 +333,16 @@ def _scan_paths(root: Path):
         for entry in entries:
             if entry.name.startswith("."):
                 continue
-            path = Path(entry.path)
             if entry.is_dir(follow_symlinks=False):
-                subdirs.append(path)
+                subdirs.append(entry.path)
             elif entry.is_file(follow_symlinks=False) and entry.name.endswith(MARKDOWN_SUFFIXES):
-                yield path, path.relative_to(root).as_posix()
+                name = os.path.relpath(entry.path, root_str).replace(os.sep, "/").replace("\\", "/")
+                yield entry.path, name
         stack.extend(reversed(subdirs))
 
 
-def _stat_entry(path: Path, digest: str) -> dict[str, Any]:
-    stat = path.stat(follow_symlinks=False)
+def _stat_entry(path: str, digest: str) -> dict[str, Any]:
+    stat = os.stat(path, follow_symlinks=False)
     return {
         "digest": digest,
         "mtime_ns": stat.st_mtime_ns,
@@ -375,13 +376,14 @@ def _prepare_tree(
     blobs: dict[str, bytes] = {}
     new_index: dict[str, dict[str, Any]] = {}
     for path, name in _scan_paths(root):
-        stat = path.stat(follow_symlinks=False)
+        stat = os.stat(path, follow_symlinks=False)
         cached = index.get(name)
         if _index_matches(cached, stat) and (objects / cached["digest"]).is_file():
             prepared[name] = cached["digest"]
             new_index[name] = cached
             continue
-        data = path.read_bytes()
+        with open(path, "rb") as source:
+            data = source.read()
         digest, data = _hash_data(data, name)
         prepared[name] = digest
         blobs[digest] = data
@@ -392,19 +394,27 @@ def _prepare_tree(
 def _current_tree(root: Path, index: dict[str, dict[str, Any]]) -> dict[str, str]:
     digests: dict[str, str] = {}
     for path, name in _scan_paths(root):
-        stat = path.stat(follow_symlinks=False)
+        stat = os.stat(path, follow_symlinks=False)
         cached = index.get(name)
         if _index_matches(cached, stat):
             digests[name] = cached["digest"]
             continue
-        data = path.read_bytes()
+        with open(path, "rb") as source:
+            data = source.read()
         digests[name], _ = _hash_data(data, name)
     return digests
 
 
 def _validate_path(name: str) -> None:
-    path = Path(name)
-    if not name or path == Path(".") or path.is_absolute() or ".." in path.parts:
+    normalized = name.replace("\\", "/")
+    first = normalized.split("/")[0]
+    if (
+        not name
+        or normalized in (".", "./")
+        or normalized.startswith("/")
+        or ":" in first
+        or ".." in normalized.split("/")
+    ):
         raise SsvcError(f"unsafe path: {name}")
 
 
@@ -523,9 +533,9 @@ def _resolve_commit(store: Store, prefix: str) -> dict[str, Any]:
     return store.get_commit(matches[0])
 
 
-def _safe_path(root: Path, name: str) -> Path:
+def _safe_path(root: Path, name: str) -> str:
     _validate_path(name)
-    return root / name
+    return os.path.join(str(root), *name.replace("\\", "/").split("/"))
 
 
 def checkout(root: Path, commit_id: str) -> str:
@@ -551,18 +561,19 @@ def checkout(root: Path, commit_id: str) -> str:
     }
     data = {name: store.get_blob(digest) for name, digest in changed.items()}
     for name in changed:
-        path = _safe_path(root, name)
-        if path.is_dir():
-            raise SsvcError(f"cannot restore over directory: {path.relative_to(root)}")
+        if os.path.isdir(_safe_path(root, name)):
+            raise SsvcError(f"cannot restore over directory: {name}")
+    for name, path in removed.items():
+        if os.path.isdir(path):
+            raise SsvcError(f"cannot remove directory: {name}")
     for path in removed.values():
-        if path.is_dir():
-            raise SsvcError(f"cannot remove directory: {path.relative_to(root)}")
-    for path in removed.values():
-        path.unlink(missing_ok=True)
+        if os.path.lexists(path):
+            os.unlink(path)
     for name, digest in changed.items():
         path = _safe_path(root, name)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data[name])
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as destination:
+            destination.write(data[name])
     store.put_index(
         {
             name: _stat_entry(_safe_path(root, name), digest)
