@@ -1,7 +1,7 @@
 [project]
 name = "ssvc"
 version = "0.1.0"
-description = "Add your description here"
+description = "Stupidly simple version control for Markdown content"
 readme = "README.md"
 authors = [
     { name = "Himanshu Sardana", email = "himanshusardana2005@gmail.com" }
