@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from ssvc import SsvcError, checkout, commit, init, main
+from ssvc import SsvcError, checkout, commit, init, log, main
 
 
 def test_init_creates_repository_and_rejects_reinit(tmp_path):
@@ -77,3 +77,29 @@ def test_cli_dispatches_commands(tmp_path, monkeypatch, capsys):
 
     assert main(["checkout", "deadbeef"]) == 1
     assert "unknown commit: deadbeef" in capsys.readouterr().err
+
+
+def test_log_lists_all_commits_newest_first(tmp_path, capsys):
+    root = tmp_path / "project"
+    init(root)
+    with pytest.raises(SsvcError, match="no commits yet"):
+        log(root)
+
+    (root / "a.md").write_text("a", encoding="utf-8")
+    first = commit(root, "first")
+    (root / "a.md").write_text("b", encoding="utf-8")
+    second = commit(root, "second")
+    capsys.readouterr()
+
+    records = log(root)
+    assert [record["id"] for record in records] == [second, first]
+    out = capsys.readouterr().out
+    assert out.index(second[:12]) < out.index(first[:12])
+    assert f"{second[:12]} (HEAD)" in out
+
+    checkout(root, first[:8])
+    capsys.readouterr()
+    log(root)
+    out = capsys.readouterr().out
+    assert f"{first[:12]} (HEAD)" in out
+    assert second[:12] in out

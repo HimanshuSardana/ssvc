@@ -171,6 +171,25 @@ def checkout(root: Path, commit_id: str) -> str:
     return target["id"]
 
 
+def log(root: Path) -> list[dict]:
+    root = Path(root).resolve()
+    head = _head_id(root)
+    if head is None:
+        raise SsvcError("no commits yet")
+    records = [
+        _load_commit(root, path.stem)
+        for path in (root / ".ssvc" / "commits").glob("*.json")
+    ]
+    if not records:
+        raise SsvcError("no commits yet")
+    records.sort(key=lambda record: record["time"], reverse=True)
+    for record in records:
+        when = datetime.fromisoformat(record["time"]).strftime("%Y-%m-%d %H:%M:%S UTC")
+        marker = " (HEAD)" if record["id"] == head else ""
+        print(f"{_short(record['id'])}{marker} {when} {record['message']}")
+    return records
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ssvc", description="Simple Markdown version control")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -184,14 +203,18 @@ def main(argv: list[str] | None = None) -> int:
     checkout_parser = commands.add_parser("checkout", help="restore a commit")
     checkout_parser.add_argument("commit", help="full or abbreviated commit id")
 
+    commands.add_parser("log", help="list all commits, newest first")
+
     args = parser.parse_args(argv)
     try:
         if args.command == "init":
             init(args.path)
         elif args.command == "commit":
             commit(_find_root(), args.message)
-        else:
+        elif args.command == "checkout":
             checkout(_find_root(), args.commit)
+        else:
+            log(_find_root())
     except (SsvcError, OSError) as exc:
         print(f"ssvc: {exc}", file=sys.stderr)
         return 1
